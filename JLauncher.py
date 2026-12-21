@@ -60,6 +60,10 @@ DEFAULTS = {
     "backup_frequency": "before_launch",
     "backup_keep":      5,
     "backup_include":   ["saves", "options.txt", "servers.dat"],
+    "download_libraries":  True,
+    "download_assets":     True,
+    "check_updates":       True,
+
 }
 
 CONFIG_PATH = Path(__file__).with_name("config.json")
@@ -225,7 +229,6 @@ def _norm_java_major(v):
     except (ValueError, TypeError):
         return None
 
-
 def find_javas():
     result = {}
     paths = set()
@@ -382,17 +385,34 @@ def find_actual_mc_version(vjson, log=None, depth=0):
             if log: log(f"    Реальная MC-версия: {ver} (из {key}='{val}')")
             return ver
     return None
-
-
 def required_java_full(version_id, vjson=None, log=None):
-    # 1) Явное указание из JSON — самое авторитетное
+    # MC 1.20.5+ и новая схема 26.x требуют Java 21.
+    # Java 22+ ломает ASM/Mixin внутри Forge (Unsupported class file major version).
+    mt = mc_tuple(version_id)
+    is_new = mt >= (1, 20, 5)
+    # "26.2", "25.1" и т.п. — новая нумерация Mojang, mc_tuple её не парсит
+    if not is_new and re.match(r'^\d{2}\.\d+', version_id):
+        is_new = True
+    if is_new:
+        if log: log(f"    MC {version_id} → Java 21 (форс)")
+        return 21
+
+    manual = GLOBAL_CONFIG.get("manual_mc_version", {}).get(version_id)
+    if manual:
+        # Если vjson указывает на новую MC (26.x) — ручная версия не главная.
+        if vjson and re.match(r'^\d{2}\.\d+', manual or ""):
+            if log: log(f"    Ручная MC-версия {manual} игнорируется (26.x)")
+        else:
+            need = required_java_base(manual)
+            if log: log(f"    Ручная MC-версия {manual} → Java {need}+")
+            return need
+
     if vjson:
         jv = _norm_java_major((vjson.get("javaVersion") or {}).get("majorVersion"))
         if jv:
             if log: log(f"    JSON требует Java {jv}")
             return jv
 
-    # 2) mainClass: knot/modlauncher/bootstraplauncher → 17+
     if vjson:
         mc_cls = (vjson.get("mainClass") or "").lower()
         if any(k in mc_cls for k in ("bootstraplauncher", "modlauncher",
@@ -400,20 +420,11 @@ def required_java_full(version_id, vjson=None, log=None):
             if log: log("    mainClass требует Java 17+")
             return 17
 
-    # 3) Forge 26.x+ — Java 25
     m = re.match(r'Forge\s+(\d+)\.', version_id)
     if m and int(m.group(1)) >= 26:
         if log: log(f"    Forge {m.group(1)}.x требует Java 25")
         return 25
 
-    # 4) Теперь ручная MC-версия
-    manual = GLOBAL_CONFIG.get("manual_mc_version", {}).get(version_id)
-    if manual:
-        need = required_java_base(manual)
-        if log: log(f"    Ручная MC-версия {manual} → Java {need}+")
-        return need
-
-    # 5) fallback
     base = required_java_base(version_id)
     if vjson:
         real = find_actual_mc_version(vjson, log)
@@ -425,13 +436,16 @@ def required_java_full(version_id, vjson=None, log=None):
     return base
 
 def pick_java(javas, need):
-    candidates = [v for v in javas if v >= need]
+    # Точное совпадение — идеал. Не берём «новее»: ASM/Mixin внутри Forge
+    # могут не понимать байткод новых Java (Unsupported class file major version).
+    if need in javas:
+        return javas[need][0]
+    candidates = [v for v in javas if v > need]
     if candidates:
         return javas[min(candidates)][0]
     if javas:
         return javas[max(javas.keys())][0]
     return None
-
 
 def check_rules(rules):
     if not rules:
@@ -853,10 +867,20 @@ def _get_lib_artifact(lib, classifier=None):
 
 
 def _get_lib_path(lib, classifier=None):
+    # 1) Если JSON дал готовый путь — используем его
     art = _get_lib_artifact(lib, classifier)
     if art and art.get("path"):
-        return LIBRARIES_DIR / art["path"]
+        p = str(art["path"]).replace("\\", "/").lstrip("/")
+        if p.lower().startswith("libraries/"):
+            p = p[len("libraries/"):]
+        return LIBRARIES_DIR / p
+    # 2) Иначе строим путь из name по maven-схеме.
+    #    Fabric/Quilt/многие другие используют только name + url, без downloads.
     name = lib.get("name", "")
+    if not isinstance(name, str) or not name:
+        return None
+    if "@" in name:
+        name = name.split("@", 1)[0]
     parts = name.split(":")
     if len(parts) < 3:
         return None
@@ -869,17 +893,30 @@ def _get_lib_path(lib, classifier=None):
 def _get_lib_url(lib, classifier=None):
     art = _get_lib_artifact(lib, classifier)
     if art and art.get("url"):
-        return art["url"]
-    if classifier:
+        u = str(art["url"])
+        # Некоторые JSON пишут "libraries/..." в начале url — это локальный префикс,
+        # в HTTP-ссылке его быть не должно.
+        if u.startswith("libraries/"):
+            u = u[len("libraries/"):]
+        return u
+
+    # Фолбэк для Fabric / сторонних репозиториев (где есть только name и базовый url)
+    name = lib.get("name", "")
+    if not isinstance(name, str) or not name:
         return None
-    base_url = lib.get("url")
-    if base_url:
-        name = lib.get("name", "")
-        parts = name.split(":")
-        if len(parts) >= 3:
-            g, a, ver = parts[0], parts[1], parts[2]
-            return f"{base_url.rstrip('/')}/{g.replace('.', '/')}/{a}/{ver}/{a}-{ver}.jar"
-    return None
+    if "@" in name:
+        name = name.split("@", 1)[0]
+    parts = name.split(":")
+    if len(parts) < 3:
+        return None
+
+    g, a, ver = parts[0], parts[1], parts[2]
+    base = (lib.get("url") or MAVEN_CENTRAL).rstrip("/")
+    rel = f"{g.replace('.', '/')}/{a}/{ver}/{a}-{ver}"
+    if classifier:
+        rel += f"-{classifier}"
+    return f"{base}/{rel}.jar"
+
 
 def _normalize_root_choice(path):
     """Принимает любую папку, возвращает ту, где лежит versions/.
@@ -2235,8 +2272,16 @@ def _download(url, dest: Path, log=None, retries=2):
             except Exception: pass
             return False
     return False
-
-
+def _is_valid_jar(path):
+    """Проверяет, что файл — валидный ZIP/JAR (с корректным концом)."""
+    try:
+        if not path.is_file():
+            return False
+        if path.stat().st_size < 100:
+            return False
+        return zipfile.is_zipfile(path)
+    except Exception:
+        return False
 def _download_many(tasks, log=None, progress_cb=None, prefix="Загрузка",
                    max_workers=16):
     """Параллельно скачивает список [(url, dest)]. Дедуп по dest.
@@ -2306,46 +2351,45 @@ def build_classpath(version_json, vdir, log=None, download=True, progress_cb=Non
         sig = None
 
 
-    cache_file = _classpath_cache_path(vdir)
-    if sig:
-        try:
-            with open(cache_file, "r", encoding="utf-8") as f:
-                cached = json.load(f)
-            if cached.get("sig") == sig:
-                cached_cp = cached.get("classpath", [])
-                if cached_cp and all(Path(p).exists() for p in cached_cp):
-                    # Проверяем, есть ли в кэше jar из versions/ (client.jar).
-                    # Для Fabric/vanilla он обязателен. Для Forge — не нужен.
-                    mc_main = (version_json.get("mainClass") or "").lower()
-                    is_forge_c = ("forge" in mc_main) or ("modlauncher" in mc_main)
-                    has_client = any(
-                        "/versions/" in str(p).replace("\\", "/")
-                        and str(p).lower().endswith(".jar")
-                        for p in cached_cp
-                    )
-                    if not is_forge_c and not has_client:
-                        if log:
-                            log("[!] Кэш без client.jar (Fabric/vanilla) — пересобираю")
-                    else:
-                        if log:
-                            log(f"[✓] Classpath из кэша: {len(cached_cp)} JAR (мгновенно)")
-                        return cached_cp
-        except Exception:
-            pass
 
     cp = []
     total = 0
     missing = []
+    broken_existing = 0
+    if log:
+        log(f"[dbg] Всего либ в version_json: {len(version_json.get('libraries', []))}")
+        for lib in version_json.get("libraries", []):
+            n = lib.get("name", "")
+            if "fabric" in n.lower():
+                rules = lib.get("rules")
+                rule_ok = check_rules(rules) if rules else True
+                p = _get_lib_path(lib)
+                exists = p.exists() if p else False
+                log(f"[dbg-fab] {n}  rules={rules is not None}  ok={rule_ok}")
+                log(f"           path={p}  exists={exists}")
     for lib in version_json.get("libraries", []):
         rules = lib.get("rules")
-        if rules and not check_rules(rules): continue
+        if rules and not check_rules(rules):
+            continue
         total += 1
         path = _get_lib_path(lib)
-        if path is None: continue
-        if path.exists():
+        if path is None:
+            continue
+        if path.exists() and _is_valid_jar(path):
             cp.append(str(path))
+        elif path.exists():
+            # Битый файл — удаляем и считаем отсутствующим
+            try:
+                path.unlink()
+            except Exception:
+                pass
+            missing.append((lib, path))
+            broken_existing += 1
         else:
             missing.append((lib, path))
+
+    if broken_existing and log:
+        log(f"[!] Найдено битых JAR'ов: {broken_existing} — перекачиваю")
     if missing:
         if download:
             if log: log(f"[*] Докачиваю {len(missing)} библиотек...")
@@ -2357,13 +2401,13 @@ def build_classpath(version_json, vdir, log=None, download=True, progress_cb=Non
             if tasks:
                 _download_many(tasks, log=log, progress_cb=progress_cb,
                                prefix="Библиотеки", max_workers=16)
-            # подбираем то, что реально лежит на диске
             for _, path in missing:
-                if path.exists():
+                if path.exists() and _is_valid_jar(path):
                     cp.append(str(path))
+                elif path.exists() and log:
+                    log(f"[!] Битый JAR (нет ZIP-заголовка): {path.name}")
         else:
             if log: log(f"[!] Нет библиотек: {len(missing)}")
-
     main_class = (version_json.get("mainClass") or "")
     mc_low = main_class.lower()
     is_forge_client = ("forge" in mc_low) or ("modlauncher" in mc_low)
@@ -2397,15 +2441,6 @@ def build_classpath(version_json, vdir, log=None, download=True, progress_cb=Non
         cp.append(str(client_jar))
     if log: log(f"[*] Classpath: {len(cp)}/{total + 1}")
 
-    if sig:
-        try:
-            with open(cache_file, "w", encoding="utf-8") as f:
-                json.dump({"sig": sig, "classpath": cp, "created": time.time()},
-                          f, ensure_ascii=False, indent=2)
-            if log:
-                log("[✓] Classpath сохранён в кэш")
-        except Exception:
-            pass
     return cp
 
 
@@ -3407,7 +3442,6 @@ class InstallDialog(tk.Toplevel):
 
         threading.Thread(target=worker, daemon=True).start()
 
-
 class Launcher(tk.Tk):
     def __init__(self):
         super().__init__()
@@ -3448,6 +3482,7 @@ class Launcher(tk.Tk):
         self._last_output_ts = time.time()
         self._running_proc = None
         self._running_pid = None
+        self._cancel_launch = threading.Event()
 
         self._apply_theme()
         self._build_ui()
@@ -3581,6 +3616,9 @@ class Launcher(tk.Tk):
         ttk.Checkbutton(opts, text="Качать библиотеки", variable=self.dl_libs_var).pack(side="left")
         self.dl_assets_var = tk.BooleanVar(value=self.cfg.get("download_assets", True))
         ttk.Checkbutton(opts, text="Качать ассеты", variable=self.dl_assets_var).pack(side="left", padx=14)
+        self.check_upd_var = tk.BooleanVar(value=self.cfg.get("check_updates", True))
+        ttk.Checkbutton(opts, text="Проверять обновления", variable=self.check_upd_var).pack(side="left")
+
 
         jrow = ttk.Frame(self)
         jrow.pack(fill="x", padx=14, pady=(0, 6))
@@ -3749,9 +3787,18 @@ class Launcher(tk.Tk):
     def stop_game(self):
         proc = self._running_proc
         pid = self._running_pid
-        if not proc or not pid or proc.poll() is not None:
+        if not proc:
+            if str(self.launch_btn.cget("state")) == "disabled":
+                self._cancel_launch.set()
+                self.stop_btn.config(state="disabled")
+                self.log_line("[*] Отменяю подготовку к запуску...")
+            else:
+                self.log_line("[*] Процесс уже завершён.")
+            return
+        if not pid or proc.poll() is not None:
             self.log_line("[*] Процесс уже завершён.")
             return
+
         self.log_line(f"[*] Останавливаю Minecraft (PID={pid})...")
 
         def _killer():
@@ -4034,12 +4081,16 @@ class Launcher(tk.Tk):
         self.cfg["last_version"] = entry["display"]
         self.cfg["download_libraries"] = self.dl_libs_var.get()
         self.cfg["download_assets"] = self.dl_assets_var.get()
+        self.cfg["check_updates"] = self.check_upd_var.get()
         save_config(self.cfg)
+
         self.launch_btn.config(state="disabled")
         self.stop_btn.config(state="normal")
+        self._cancel_launch.clear()
         threading.Thread(target=self._do_launch,
                          args=(version_id, username, ram_mb, java_path, root),
                          daemon=True).start()
+
 
     def _do_launch(self, version_id, username, ram_mb, java_path, root):
         _set_root(root)
@@ -4160,7 +4211,11 @@ class Launcher(tk.Tk):
             else:
                 self.log_line("[*] Все сборки уже указывают на максимальные локальные версии.")
 
-            self._check_and_prompt_update_early(version_id, java_path)
+            if self.check_upd_var.get():
+                self._check_and_prompt_update_early(version_id, java_path)
+            else:
+                self.log_line("[*] Проверка обновлений отключена.")
+
 
             vjson = load_version_json(version_id, log=self.log_line, java_path=java_path)
             if not vjson:
@@ -4190,6 +4245,7 @@ class Launcher(tk.Tk):
             if not main_class:
                 self.log_line("[!] mainClass отсутствует.")
                 return
+            self.log_line(f"[dbg] mainClass = {main_class}")
 
             def progress(cur, tot, prefix):
                 self.log_progress("    " + make_progress_bar(cur, tot, 30, prefix))
@@ -4258,6 +4314,7 @@ class Launcher(tk.Tk):
                 "launcher_version":    "1.0",
                 "classpath":           cp_str,
                 "classpath_separator": CLASSPATH_SEP,
+                "library_directory":   str(LIBRARIES_DIR),
                 "resolution_width":    "1280",
                 "resolution_height":   "720",
                 "auth_xuid":           xuid,
@@ -4266,6 +4323,7 @@ class Launcher(tk.Tk):
 
             jvm_args = build_jvm_flags(ram_mb, actual, log=self.log_line)
             jvm_args += [
+                f"-DlibraryDirectory={LIBRARIES_DIR}",
                 f"-Djava.library.path={natives_dir}",
                 f"-Dorg.lwjgl.librarypath={natives_dir}",
                 "-Dorg.lwjgl.util.Debug=false",
@@ -4273,10 +4331,31 @@ class Launcher(tk.Tk):
                 "-Dminecraft.launcher.version=1.0",
             ]
             if "arguments" in vjson:
-                for a in collect_args(vjson["arguments"].get("jvm", []), ctx):
+                jvm_list = collect_args(vjson["arguments"].get("jvm", []), ctx)
+                if log_fn := self.log_line:
+                    log_fn(f"[dbg] jvm args из JSON: {len(jvm_list)} шт.")
+                    for a in jvm_list:
+                        log_fn(f"    {a}")
+                skip_next = False
+                for a in jvm_list:
+                    if skip_next:
+                        skip_next = False
+                        continue
+                    if a in ("-cp", "-classpath"):
+                        skip_next = True
+                        continue
+                    if a.strip() == "${classpath}":
+                        continue
+                    if a.startswith("-DFabricMcEmu="):
+                        if log_fn: log_fn("[dbg] вырезал -DFabricMcEmu")
+                        continue
+                    if a.strip() == "net.minecraft.client.main.Main":
+                        if log_fn: log_fn("[dbg] вырезал net.minecraft.client.main.Main")
+                        continue
                     a = a.replace("${classpath_separator}", CLASSPATH_SEP)
+                    for k, v in ctx.items():
+                        a = a.replace("${%s}" % k, str(v))
                     jvm_args.append(a)
-
             jvm_args, skipped = filter_jvm_args_for_java(jvm_args, actual)
             if skipped:
                 self.log_line(f"[*] Вырезано Java {actual}: {len(skipped)} флагов")
@@ -4339,6 +4418,41 @@ class Launcher(tk.Tk):
                     jvm_args.append(f"-Dfabric.addMods={fabric_mods}")
                     self.log_line(f"[✓] fabric.addMods = {fabric_mods}")
 
+            mc_main_low = (vjson.get("mainClass") or "").lower()
+            if "bootstrap" in mc_main_low or "bootstraplauncher" in mc_main_low:
+                # Forge Bootstrap 1.20.5+ ожидает точный список модулей из win_args.txt.
+                # Весь classpath в -p даёт дубликаты модулей (net.minecraftforge.unsafe
+                # лежит в нескольких jar'ах сразу).
+                wa = get_forge_win_args(version_id, vjson, log=self.log_line)
+                if wa:
+                    added = 0
+                    for a in wa:
+                        if a not in jvm_args:
+                            jvm_args.append(a)
+                            added += 1
+                    self.log_line(f"[✓] Из win_args.txt добавлено аргументов: {added}")
+                else:
+                    self.log_line("[!] win_args.txt не найден — пересобираю ignoreList")
+                    base_ver = version_id
+                    if isinstance(vjson, dict) and isinstance(vjson.get("inheritsFrom"), str):
+                        base_ver = vjson["inheritsFrom"]
+                    mc_jar = base_ver.split("-forge-")[0].split("-fabric-")[0]
+                    merged = []
+                    for a in jvm_args:
+                        if isinstance(a, str) and a.startswith("-DignoreList="):
+                            val = a[len("-DignoreList="):]
+                            for part in val.split(","):
+                                p = part.strip()
+                                if p and p not in merged:
+                                    merged.append(p)
+                    for extra in (mc_jar, mc_jar + ".jar", "client", "client.jar",
+                                  "client-extra", "client-extra.jar"):
+                        if extra not in merged:
+                            merged.append(extra)
+                    jvm_args[:] = [a for a in jvm_args
+                                   if not (isinstance(a, str) and a.startswith("-DignoreList="))]
+                    jvm_args.append("-DignoreList=" + ",".join(merged) + ",")
+                    self.log_line(f"[✓] ignoreList пересобран: {mc_jar}, client, client-extra")
             jvm_args += ["-cp", cp_str, main_class]
 
             if "arguments" in vjson:
@@ -4409,7 +4523,13 @@ class Launcher(tk.Tk):
 
             while "--demo" in game_args:
                 game_args.remove("--demo")
-                        # --- Бэкап перед запуском ---
+
+            if self._cancel_launch.is_set():
+                self.log_line("[!] Запуск отменён пользователем.")
+                return
+
+            # --- Бэкап перед запуском ---
+
             try:
                 if _backup_should_run(game_dir, self.cfg):
                     self.log_line("[*] Создаю бэкап перед запуском...")
@@ -4418,7 +4538,13 @@ class Launcher(tk.Tk):
                         self.log_line(f"[!] Бэкап не создан: {berr}")
             except Exception as be:
                 self.log_line(f"[!] Ошибка бэкапа: {be}")
-
+            
+            # Forge Bootstrap (1.20.5+) требует --launchTarget
+            main_cls = (vjson.get("mainClass") or "").lower()
+            if ("bootstrap" in main_cls or "bootstraplauncher" in main_cls):
+                if "--launchTarget" not in game_args:
+                    game_args += ["--launchTarget", "forgeclient"]
+                    self.log_line("[*] Добавлен --launchTarget forgeclient для Forge Bootstrap")
             cmd = [java_path] + jvm_args + game_args
             self.log_line(f"gameDir: {game_dir}")
             self.log_line("Команда (сокращённо):")
@@ -4556,6 +4682,7 @@ class Launcher(tk.Tk):
             except ValueError: pass
             self.cfg["download_libraries"] = self.dl_libs_var.get()
             self.cfg["download_assets"] = self.dl_assets_var.get()
+            self.cfg["check_updates"] = self.check_upd_var.get()
             save_config(self.cfg)
         except Exception:
             pass
